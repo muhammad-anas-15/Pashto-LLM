@@ -1,0 +1,224 @@
+Project Overview:
+
+   * Pashto Mini-GPT is a miniature GPT (decoder-only Transformer) built from scratch in PyTorch for Pashto—a low-resource language and tokenizer alongside classical NLP concepts.
+
+   * Instead of downloading a giant pretrained model, you built the whole pipeline so you can see how raw Pashto text turns into numbers, how a neural network predicts the next token, and how a small GPT compares against a classic n-gram baseline and dialect edit-distance checks.
+
+Key pillars in the project:
+
+	i) Data & Normalization: Pulls Pashto text, unifies look-alike Arabic/Persian/Pashto letters and digits, cleans unwanted marks, and splits into train.txt and val.txt.
+
+       ii) Tokenization (char vs. bpe): Compares character-level tokens against byte-level Byte-Pair Encoding (BPE).
+
+      iii) Classical Baseline (ngram.py): Uses token counts and smoothing to predict next tokens without a neural network.
+
+       iv) Decoder-Only Transformer (model.py & train.py): Uses token/position embeddings, causal multi-head self-attention, MLPs, residual connections, and LayerNorm trained with cross-entropy loss.
+
+        v) Evaluation & Dialect Check (evaluate.py, dialect_distance.py, app.py): Compares models fairly using Bits Per Character (BPC), checks dialect similarity with Levenshtein distance, and serves a Gradio web demo.
+
+
+Code:
+     * Start inside pashto-mini-gpt/ (with your .venv active) and follow the exact data flow from raw text to model outputs:
+
+	1) Data Layer (data/, get_data.py, data_prep.py) — how raw Pashto text is cleaned, normalized, and split.
+
+	2) Tokenization Layer (tokenizers/, tok.py) — how characters and subwords become token IDs, and why BPE changes sequence length.
+
+	3) Classical Baseline (ngram.py) — how count-based probability and smoothing work before deep learning.
+
+	4) Transformer Architecture (model.py) — embeddings, causal self-attention, MLP blocks, logits, and generate().
+
+	5) Training & Evaluation (train.py, evaluate.py) — loss, backpropagation, checkpoints, perplexity vs. BPC, and fine-tuning.
+
+	6) Applied Scripts & Demo (dialect_distance.py, app.py, notebooks) — Levenshtein dialect distance, the Gradio UI, and how the notebooks tie it together.
+	
+	<----------------------------------------------------------------->
+
+Step 1: Data Normalization
+
+  i) get_data.py  -- Fetching Raw Pashto Text
+
+	- Uses Hugging Face datasets (load_dataset("wikimedia/wikipedia", "20231101.ps", split="train")) to download the Pashto Wikipedia dump.
+
+	- Creates data/raw if it does not exist and writes articles into data/raw/wikipedia_ps.txt (stripping \r).
+
+	- Because Pashto Wikipedia is relatively small, the script notes you can drop extra .txt files (like cc100, OSCAR, or news text) into data/raw/ to expand the corpus.
+
+  ii) data_prep.py -- Normalization, Filtering & Train/Val Split
+
+	- Why normalize? Raw text has spelling variations and noise. If the same word is written in different forms, a model treats them as separate tokens and wastes capacity.
+
+	- normalize(text) step by step:
+
+	    i) unicodedata.normalize("NFKC", text) merges visually/compatibly equivalent Unicode characters.
+
+	   ii) _MAP unifies look-alike Arabic/Persian/Urdu characters into consistent forms (e.g., ك $\to$ ک, ی and ى $\to$ ي, ە and ہ $\to$ ه) and converts Arabic-Indic (٠–٩) and Persian (۰–۹) digits to ASCII (0–9).
+	
+	  iii) _STRIP removes tatweel (\u0640), diacritics/harakat, zero-width/bidi control characters, and BOM.
+
+	   iv) Collapses spaces/tabs/non-breaking spaces into a single space and trims leading/trailing whitespace.
+
+	- arabic_ratio(s): Checks what fraction of alphabetic characters fall in the Arabic (\u0600–\u06ff) or Arabic Supplement (\u0750–\u077f) Unicode blocks.
+
+	- main() pipeline:
+
+		* Reads .txt files from --raw (defaults to data/raw).
+		* Normalizes each line and skips lines shorter than --min_len (default 20), with arabic_ratio < 0.6, or already in seen (deduplication).
+		* Shuffles kept lines with a fixed seed (random.Random(0)) so the split is reproducible, puts val_frac (default 5%, at least 1 line) into val.txt, and puts the remaining 95% into train.txt.
+		
+		* Also supports --raw and --out flags so you can reuse it on dialect files (such as data/dialects/...).
+
+------------------------------------------------------------------------------------------------------------------------------
+
+Step 2: Tokenization (tok.py, char.json, bpe.json)
+
+    * Models cannot read raw strings—they work on integer IDs. tok.py gives you two ways to convert text into IDs and back so you can compare character-level vs. subword tokenization.
+
+    i) CharTokenizer (char.json)
+
+	- Builds itos (index-to-string list) and stoi (string-to-index map) from characters appearing at least min_count=5 times in train.txt, reserving index 0 for <unk>.
+
+	- encode(text) maps each character to its ID (falling back to 0 if unseen); decode(ids) joins characters back while skipping 0.
+
+	- Notice in char.json that itos includes Pashto/Arabic characters plus punctuation, digits, and some non-Pashto characters from Wikipedia articles.   
+
+	- Trade-off: Tiny vocabulary, very long token sequences (1 token = 1 character).
+
+    ii) BPETokenizer (bpe.json)
+
+	- Uses Hugging Face tokenizers (Rust-backed) with ByteLevel pre-tokenization and decoding, trained on train.txt.
+
+	- Starts with 256 byte-level symbols and repeatedly merges the most frequent adjacent pair into new tokens up to vocab_size (e.g., 2000 in your bpe.json).   
+
+	- In bpe.json, Ġ represents a space in ByteLevel encoding, and Pashto UTF-8 multi-byte sequences get merged into frequent subwords/words.   
+
+	- Large texts (>= 2,000,000 chars) are encoded in ~1,000,000-char chunks along newlines to keep memory usage reasonable.
+
+	- Trade-off: Larger vocabulary, shorter sequences (more characters per token), and zero <unk> because it falls back to bytes.
+
+    iii) Helper & CLI (load_tokenizer & __main__)
+
+	- load_tokenizer(path) inspects the saved JSON ("itos" means CharTokenizer, otherwise BPETokenizer).
+
+	- Running tok.py saves the tokenizer, prints val chars/token on up to 500,000 validation chars, and checks round-trip decode(encode(s)) == s on the first 60 chars.
+	
+------------------------------------------------------------------------------------------------------------------------------
+
+Step 3: Classical Baseline (ngram.py)
+
+    * Before training a neural network, ngram.py builds a count-based language model (your NLP course baseline). 
+    * It predicts the next token w based on the previous tokens (context/history), without any weights, layers, or gradients.
+
+   1) How NGram Works
+
+	- Integer-packed context keys: Instead of storing Python tuples or strings for context history, it packs previous token IDs into a single base-V integer (key += ids[i - k] * self.pw[k - 1]), keeping memory usage low.   
+
+	- fit(ids): Scans through ids and counts:
+
+		ctx[k][key]: how often a context of length k appears.
+		cnt[k][key * V + w]: how often token w follows that context.
+
+	- prob(hist, w, order) (Recursive Dirichlet / Additive Smoothing):
+
+	     * Starts with a uniform base probability p = 1.0 / V (order 0).
+	     * Steps up from shorter to longer context up to order, blending current counts with the lower-order probability using alpha (default 1.0):
+
+		Pk(w | h) = count(h, w) + α . Pk-1(w | h')} / count(h) + α
+
+	     * If a context or token was never seen in training (c = 0, cw = 0), it safely falls back instead of giving zero probability.   
+
+	- nll(ids, order): Sums -math.log(prob) (in nats) for every token in ids.
+
+   2) Metrics & Fair Comparison (main())
+
+	* Fits once up to max(a.orders) on up to max_train_tokens (default 4,000,000), then evaluates each requested n on val_text (capped at 300,000 chars by default).   
+
+	* Perplexity / token (math.exp(nll / len(val_ids))): Measures uncertainty per token—only compare perplexity across models using the same tokenizer.
+
+	* Bits / char (nll / math.log(2) / len(val_text)): Normalizes error by total characters, letting you fairly compare char vs. BPE and n-gram vs. GPT.
+
+------------------------------------------------------------------------------------------------------------------------------
+
+Step 4:  Transformer Architecture (model.py)
+
+     * model.py defines the actual neural network—a decoder-only GPT trained from scratch on Pashto text.
+
+   1) Building Blocks Inside 
+
+	- GPTConfig: Holds hyperparameters (vocab_size, block_size max context length, n_layer, n_head, n_embd, dropout).
+
+	- CausalSelfAttention:
+
+		* Projects input x of shape (B, T, C) into q, k, v via self.qkv, splits into n_head heads (head_size = C // n_head), and transposes to (B, n_head, T, head_size).
+
+		* Uses F.scaled_dot_product_attention(..., is_causal=True) so each token only attends to itself and earlier tokens (preventing future peeking).
+
+		* Merges heads back to (B, T, C) and applies self.proj + residual dropout.
+	
+	- MLP: Position-wise feed-forward network that expands C $\to$ 4 * C (fc), applies smooth non-linearity (F.gelu), projects 4 * C $\to$ C (proj), and applies dropout.
+
+	- Block (Pre-Norm + Residuals):
+
+		* Runs LayerNorm before attention and MLP, adding outputs back to x (x = x + ...) so gradients flow cleanly through deep layers.
+
+ 
+   2) Full GPT Flow (forward, configure_optimizers, generate)
+
+	- __init__: Creates token embeddings (wte), position embeddings (wpe), n_layer blocks, final LayerNorm (ln_f), and output head (C $\to$ vocab_size). Ties head.weight = self.wte.weight to save parameters and scales residual proj.weight initializations by 0.02 / sqrt(2 * n_layer) for training stability.
+
+	- forward(idx, targets=None):
+
+		* Adds token + position embeddings + dropout, passes through all blocks, applies ln_f, and computes logits of shape (B, T, V).
+
+		* When targets are passed, computes F.cross_entropy over all (B * T) token positions.
+
+	- configure_optimizers: Uses AdamW (betas=(0.9, 0.95)), applying weight_decay only to ≥ 2D weight matrices and 0.0 to 1D biases/LayerNorm scales.
+
+
+	- generate (@torch.no_grad()): Autoregressively predicts one token at a time, cropping idx to the last block_size tokens, scaling logits by temperature, filtering to top_k tokens, sampling via torch.multinomial, and appending the new token.
+
+------------------------------------------------------------------------------------------------------------------------------
+
+Step 5: Training & Evaluation
+
+   i) train.py — Training Loop, Checkpointing & Fine-Tuning
+
+	- Presets & Hardware: Automatically picks cuda, mps, or cpu, and supports --preset tiny (block_size=128, n_layer=4, n_head=4, n_embd=128, batch_size=32) for faster CPU runs vs. small (256, 6, 6, 384, 64) for GPU.
+
+	- Batching (get_batch): Encodes train.txt and val.txt into 1D token tensors, samples random start indices, and builds x (window of length T) and y (same window shifted by 1 token) so every position predicts the next token.
+
+	- LR Schedule & Stability: Uses linear warmup for warmup steps (200) followed by cosine decay down to min_lr (1e-4), set_to_none=True gradient resets, gradient norm clipping at 1.0, and fp16 autocast + GradScaler when running on CUDA.
+
+	- Best Checkpoint & Fine-Tuning: Evaluates every eval_interval steps (250), saves ckpt.pt + tokenizer.json to out_dir only when validation loss improves (best), and supports --init_from to load saved weights/config and continue training on new data (such as a dialect).
+
+   ii) evaluate.py — Fair Model Comparison with Sliding Windows
+
+	- sliding_nll: Moves across ids in steps of stride = block // 2 (half context window), scoring only the newest trg = end - prev_end tokens each step so every token is scored once and gets rich prior context without repeated over-counting.
+
+	- Why BPC Matters: Converts NLL from nats to bits (nll / math.log(2)) and divides by character count (chars) so character and BPE tokenizers can be compared apples-to-apples, whereas per-token perplexity depends on token granularity.
+
+------------------------------------------------------------------------------------------------------------------------------
+
+Step 6: Dialect Distance, Gradio App & Notebooks
+
+  1) dialect_distance.py — Dialect Similarity via Edit Distance
+
+	- Generates n_samples (default 30) continuations starting from \n, extracts words with regex r"\w+", and drops the last word of each sample (ws[:-1]) because it may be cut off mid-word.
+
+	- For each --ref name=path dialect file, normalizes the text with data_prep.normalize(), builds a vocabulary of the top top_vocab (50,000) most frequent words, and computes normalized Levenshtein edit distance (0 = identical, 1 = completely different) via rapidfuzz.process.extractOne(..., scorer=Levenshtein.normalized_distance).
+
+	- Prints mean normalized edit distance (lower = closer to that dialect) and % words found exactly (d == 0), making it easy to test whether fine-tuning on a dialect lowers its distance.
+
+   2) app.py — Gradio Web Demo
+
+	- Discovers trained checkpoints in out/*/ckpt.pt (find_runs) and caches loaded tokenizers, models, and parameter counts (get(run)).
+
+	- When pashto_only is checked, masks out (-float("inf")) vocabulary tokens that produce Latin letters or <unk> (char id 0).
+
+	- Streams generated text (stream) into an RTL Pashto paper view (dir="rtl" lang="ps"), highlighting model-generated words with a gold underline, supporting presets (Careful, Balanced, Wild), a Stop button (settle), and a Google Translate link (ps → en).
+
+   3) Notebooks (pashto_mini_gpt.ipynb & pashto_mini_gpt_executed.ipynb)
+
+	- Both notebooks walk through steps 0–8 using sys.executable (PY) inside pashto-mini-gpt/.
+
+	- In pashto_mini_gpt_executed.ipynb, cells 1–4 show execution outputs on your Windows .venv (device: cpu, 20,529 Wikipedia articles, 10,781 val lines / 204,849 train lines), while cells 5+ have null execution counts—meaning you started local/CPU prep and can either finish the remaining cells/Colab GPU runs or copy your Colab checkpoints (ckpt.pt + tokenizer.json) into out/<run>/ to run evaluate.py, dialect_distance.py, and app.py.

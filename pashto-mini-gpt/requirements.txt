@@ -1,0 +1,6 @@
+torch
+tokenizers
+datasets
+rapidfuzz
+gradio
+numpy
